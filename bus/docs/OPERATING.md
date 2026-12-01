@@ -86,6 +86,7 @@ $data = "$env:LOCALAPPDATA\sommelier"
 * `token list` shows name, role and creation time. The file holds only salted hashes, so a lost token cannot be shown again: `sommelier token rotate NAME` issues a new one with the same role and the old one stops working within seconds.
 * `token revoke` removes the entry. A running hub rereads `tokens.json` every 2 seconds and closes every open connection of that token within about 2 more seconds. The client sees `token revoked` and stops.
 * There is no rotate command. To replace a token: `revoke`, then `add` with the same name. `add` refuses a name that already has a token.
+* With the hub started `--bind-tokens`, a member's token is bound to the network block it first connects from (an invite shared by accident, or moved to the wrong person, then only works in one place). `sommelier token release NAME...` clears the binding for a name; the next connection of that name binds it again. The hub reads `bindings.json` live, no restart needed.
 
 ### Roles
 
