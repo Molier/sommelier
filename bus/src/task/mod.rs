@@ -481,6 +481,18 @@ pub fn settle_order_fields(
     Ok(notes)
 }
 
+/// The fields `task.edit` takes.
+const EDIT_FIELDS: [&str; 8] = [
+    "title",
+    "kind",
+    "scope",
+    "done_when",
+    "priority",
+    "deps",
+    "feature",
+    "brief_sha256",
+];
+
 fn require_orchestrator(ctx: &OpContext<'_>, op: &str) -> Result<(), String> {
     if !matches!(ctx.caller.role, Role::Orchestrator | Role::Hub) {
         return Err(format!("only an orchestrator may run `{op}`"));
@@ -499,15 +511,33 @@ pub fn on_op(
     let mut out = Map::new();
 
     match op {
-        "task.add" => {
+        "task.add" | "task.edit" => {
             require_orchestrator(ctx, op)?;
+            let edit = op == "task.edit";
             let id = str_field(body, "id")
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "task.add requires `id`".to_owned())?;
+                .ok_or_else(|| format!("{op} requires `id`"))?;
+            // An edit changes what an order says, never where it is: state, attempt, lease and branch
+            // are not in the list.
+            let only_text;
+            let body = if edit {
+                only_text = Value::Object(
+                    EDIT_FIELDS
+                        .iter()
+                        .filter_map(|k| Some(((*k).to_owned(), body.get(k)?.clone())))
+                        .collect(),
+                );
+                if only_text.as_object().is_none_or(Map::is_empty) {
+                    return Err(format!("task.edit needs one of {}", EDIT_FIELDS.join(", ")));
+                }
+                &only_text
+            } else {
+                body
+            };
             let upsert = bool_field(body, "upsert").unwrap_or(false);
             // `existing: true` updates a task that must already exist (used by `task land`), so a
             // mistyped id is refused instead of creating a new task.
-            let existing = bool_field(body, "existing").unwrap_or(false);
+            let existing = edit || bool_field(body, "existing").unwrap_or(false);
             let found = query_task(ctx.store.connection(), &id)?;
             if existing && found.is_none() {
                 return Err(format!("task `{id}` not found"));
@@ -523,17 +553,82 @@ pub fn on_op(
                 ready_at: now_sec,
                 ..TaskRow::default()
             });
+            let before = row.clone();
+            if edit && matches!(before.state.as_str(), "closed" | "cancelled") {
+                return Err(format!(
+                    "task `{id}` is {}, it cannot be edited",
+                    before.state
+                ));
+            }
             merge_task_fields(&mut row, body);
             if row.state == "closed" && row.closed_at == 0 {
                 row.closed_at = now_sec;
             }
             settle_feature(&mut row, body, &ctx.config().data_dir)?;
-            let notes = settle_order_fields(&mut row, body, &risk::default_hold_paths())?;
+            // A new feature fills scope and done condition of a new order. An edit keeps what is
+            // there unless it names them.
+            if edit {
+                if body.get("scope").is_none() && !before.scope.is_empty() {
+                    row.scope.clone_from(&before.scope);
+                }
+                if body.get("done_when").is_none() && !before.done_when.is_empty() {
+                    row.done_when.clone_from(&before.done_when);
+                }
+            }
+            let hold_paths = risk::default_hold_paths();
+            let mut notes = if !edit {
+                settle_order_fields(&mut row, body, &hold_paths)?
+            } else if row.scope != before.scope {
+                // An edit names no risk: a guarded order stays guarded, a low one stays low while
+                // its new scope allows it.
+                let low = risk::met_hold_paths(&row.scope, &hold_paths).is_empty();
+                let keep = match before.risk.as_str() {
+                    "guarded" => json!({ "risk": "guarded" }),
+                    "low" if low => json!({ "risk": "low" }),
+                    _ => json!({}),
+                };
+                settle_order_fields(&mut row, &keep, &hold_paths)?
+            } else {
+                Vec::new()
+            };
+            if edit && has_required_fields(&before) && !has_required_fields(&row) {
+                return Err("title, kind, scope and done_when cannot be emptied".into());
+            }
             if !row.brief_sha256.is_empty()
                 && (row.brief_sha256.len() != 64
                     || !row.brief_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err("brief_sha256 must be a 64-character hex SHA-256 digest".into());
+            }
+            // `work` can not start an order whose brief the hub does not have. A context without a
+            // data folder (a test of this module alone) has no store to look in.
+            let data_dir = &ctx.config().data_dir;
+            let makes_ready = row.state == "ready" && (edit || str_field(body, "state").is_some());
+            if (str_field(body, "brief_sha256").is_some() || makes_ready)
+                && !row.brief_sha256.is_empty()
+                && !data_dir.as_os_str().is_empty()
+                && !matches!(
+                    crate::brief::get_brief(data_dir, &row.brief_sha256),
+                    Ok(Some(_))
+                )
+            {
+                return Err(format!(
+                    "the hub has no brief with sha256 {}: upload it first (`--brief FILE`)",
+                    row.brief_sha256
+                ));
+            }
+            if edit {
+                if row == before {
+                    out.insert("task".into(), json!(row));
+                    out.insert("unchanged".into(), json!(true));
+                    return Ok(out);
+                }
+                if let Some(l) = query_active_lease_for_task(ctx.store.connection(), &id)? {
+                    notes.push(format!(
+                        "{} holds this task (attempt {}): tell them what changed",
+                        l.owner, l.attempt
+                    ));
+                }
             }
             if row.state.is_empty() {
                 row.state = if has_required_fields(&row) {
@@ -565,11 +660,11 @@ pub fn on_op(
                 body: json!({
                     "v": 1,
                     "task": id,
-                    "prev": "",
+                    "prev": if edit { before.state.as_str() } else { "" },
                     "state": row.state,
                     "attempt": row.attempt,
                     "by": ctx.caller.name,
-                    "reason": "added",
+                    "reason": if edit { "edited" } else { "added" },
                     "task_row": row,
                 })
                 .to_string(),

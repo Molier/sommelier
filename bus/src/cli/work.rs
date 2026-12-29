@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::brief;
 use crate::client::{self, Opts};
 use crate::exit;
+use crate::task::MAX_CHECKPOINT_NOTE_CHARS;
 use crate::{errln, outln};
 
 struct ParsedArgs {
@@ -216,6 +217,37 @@ async fn cmd_work(raw: &[String]) -> Result<ExitCode, String> {
     };
     let json_out = a.flag("json");
     let opts = client_opts(&a)?;
+    let brief_out = a.get("brief-out").unwrap_or(".sommelier/brief.md");
+    let refused = |e: &str| {
+        if json_out {
+            outln!(
+                "{}",
+                json!({ "ok": false, "code": exit::REFUSED, "reason": e })
+            );
+        } else {
+            errln!("refused: {e}");
+        }
+        Ok(exit::code(exit::REFUSED))
+    };
+
+    // Before the lease: the brief has somewhere to go and the hub has it. A key member may read it
+    // only with the lease (403), and a failure here that is not about the brief is for task.work.
+    let mut fetched = None;
+    if let Ok(shown) = call_op(&opts, "task.show", json!({ "id": task_id })).await
+        && let Some(sha) = shown["task"]["brief_sha256"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = check_writable(Path::new(brief_out)) {
+            return refused(&format!("cannot write {brief_out}: {e}"));
+        }
+        match brief::get_task_brief_http(&opts, task_id, sha).await {
+            Ok(text) => fetched = Some((sha.to_owned(), text)),
+            Err(e) if e.contains("HTTP 403") => {}
+            Err(e) => return refused(&e),
+        }
+    }
+
     let reply = match call_op(
         &opts,
         "task.work",
@@ -231,53 +263,26 @@ async fn cmd_work(raw: &[String]) -> Result<ExitCode, String> {
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            if json_out {
-                outln!(
-                    "{}",
-                    json!({ "ok": false, "code": exit::REFUSED, "reason": e })
-                );
-            } else {
-                errln!("refused: {e}");
-            }
-            return Ok(exit::code(exit::REFUSED));
-        }
+        Err(e) => return refused(&e),
     };
 
     let task = &reply["task"];
     let lease = &reply["lease"];
     let brief_sha = task["brief_sha256"].as_str().unwrap_or("");
-    let brief_out = a.get("brief-out").unwrap_or(".sommelier/brief.md");
     if !brief_sha.is_empty() {
-        let key = if brief::get_brief_http(&opts, task_id, Some(brief_sha))
-            .await
-            .is_ok()
-        {
-            task_id.as_str()
-        } else {
-            brief_sha
+        let text = match fetched {
+            Some((sha, text)) if sha == brief_sha => Ok(text),
+            _ => brief::get_task_brief_http(&opts, task_id, brief_sha).await,
         };
-        let (text, _actual) = match brief::get_brief_http(&opts, key, Some(brief_sha)).await {
-            Ok(b) => b,
-            Err(e) => {
-                if json_out {
-                    outln!(
-                        "{}",
-                        json!({ "ok": false, "code": exit::REFUSED, "reason": e })
-                    );
-                } else {
-                    errln!("refused: {e}");
-                }
-                return Ok(exit::code(exit::REFUSED));
-            }
-        };
-        let out_path = Path::new(brief_out);
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create brief dir: {e}"))?;
+        let written = text.and_then(|text| {
+            let out_path = Path::new(brief_out);
+            check_writable(out_path)
+                .and_then(|()| fs::write(out_path, text))
+                .map_err(|e| format!("cannot write {brief_out}: {e}"))
+        });
+        if let Err(e) = written {
+            return refused(&give_back(&opts, task_id, task, &e).await);
         }
-        fs::write(out_path, text).map_err(|e| format!("cannot write {brief_out}: {e}"))?;
     }
 
     if json_out {
@@ -301,6 +306,41 @@ async fn cmd_work(raw: &[String]) -> Result<ExitCode, String> {
         );
     }
     Ok(exit::code(exit::OK))
+}
+
+/// Makes the folder of `path` and proves that the file can be written, without changing a file that
+/// is there.
+fn check_writable(path: &Path) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    if path.exists() {
+        fs::OpenOptions::new().append(true).open(path)?;
+    } else {
+        let probe = parent.join(format!(".sommelier-probe-{}", std::process::id()));
+        fs::File::create(&probe)?;
+        fs::remove_file(probe)?;
+    }
+    Ok(())
+}
+
+/// `work` could not finish after it took the lease: hands the order back, so that it does not stay
+/// leased to someone who never started. Keeps the resume note and commit of the order. Returns the
+/// error to show.
+async fn give_back(opts: &Opts, task_id: &str, task: &Value, error: &str) -> String {
+    let old = task["resume_note"].as_str().unwrap_or("");
+    let note: String = format!("{old}\n`work` could not start: {error}")
+        .trim()
+        .chars()
+        .take(MAX_CHECKPOINT_NOTE_CHARS)
+        .collect();
+    let body = json!({ "task": task_id, "note": note, "sha": task["resume_sha"] });
+    match call_op(opts, "task.handover", body).await {
+        Ok(_) => format!("{error} (the lease was given back)"),
+        Err(e) => format!("{error} (the lease is still yours, giving it back failed: {e})"),
+    }
 }
 
 async fn cmd_checkpoint(raw: &[String]) -> Result<ExitCode, String> {

@@ -65,6 +65,7 @@ BACKLOG, WORK & LANDING
   sommelier task add --kind K --title T --feature ID --brief FILE   (scope and done condition from the feature map)
   sommelier feature list [--area A] | show ID | check [--file F] [--profiles DIR] | touching PATH... [--json]
   sommelier task list [--state S] [--mine] | show ID | cancel ID | requeue ID | import-board FILE [--json]
+  sommelier task edit ID [--title T] [--scope G] [--done-when D] [--brief FILE] ... (orchestrator) | brief ID [--out FILE]
   sommelier next [--wait SECS] [--class C] [--peek] | work ID | checkpoint ID --file F | done ID ... | stuck ID --why TEXT
   sommelier decline ID --why TEXT | ask --task ID TEXT | offers [--top N]
   sommelier land enqueue REF SHA | next | result BATCH --result R | approve REF SHA | list | sweep [--repo DIR]
@@ -1258,7 +1259,7 @@ unless --kind STATUS or --all is given.
             true,
         ),
         "task" => (
-            "sommelier task add --kind K --title T --scope G --done-when D --brief FILE [--id ID] [--priority P] [--after ID] [--branch B] [--accepts C] [--feature ID] [--prior-art] [--json] | list [--state S] [--mine] | show ID | cancel ID [--reason TEXT] | requeue ID [--reason TEXT] [--note TEXT] | import-board FILE [--dry-run]",
+            "sommelier task add --kind K --title T --scope G --done-when D --brief FILE [--id ID] [--priority P] [--after ID] [--branch B] [--accepts C] [--feature ID] [--prior-art] [--json] | list [--state S] [--mine] | show ID | edit ID [--title T] [--kind K] [--scope G] [--done-when D] [--priority P] [--after ID]... [--no-deps] [--feature F] [--brief FILE] | brief ID [--out FILE] | cancel ID [--reason TEXT] | requeue ID [--reason TEXT] [--note TEXT] | import-board FILE [--dry-run]",
             "Manages the task backlog in state.db and uploads task briefs by SHA-256.\n",
             true,
         ),

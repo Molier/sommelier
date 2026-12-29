@@ -160,7 +160,7 @@ pub enum OpWho {
 /// `None` for an op that another module owns and checks itself.
 pub fn op_who(op: &str) -> Option<OpWho> {
     Some(match op {
-        "task.add" | "task.cancel" | "task.requeue" => OpWho::Orchestrator,
+        "task.add" | "task.edit" | "task.cancel" | "task.requeue" => OpWho::Orchestrator,
         "task.checkpoint" | "task.done" | "task.stuck" | "task.handover" | "task.decline" => {
             OpWho::Holder
         }

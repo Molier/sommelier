@@ -19,6 +19,10 @@ usage:
   the run that proves it as its done condition. Without --feature both are required.
   sommelier task list [--state S] [--mine] [--json]
   sommelier task show ID [--json]
+  sommelier task edit ID [--title T] [--kind K] [--scope G] [--done-when D] [--priority P] [--after ID]... [--no-deps] [--feature F] [--brief FILE] [--json]
+  Orchestrator only. Changes the given fields of an order that is not closed or cancelled, never its state,
+  attempt, lease or branch. `--after` replaces the dependencies, `--no-deps` removes them.
+  sommelier task brief ID [--out FILE]
   sommelier task cancel ID [--reason TEXT] [--json]
   sommelier task requeue ID [--reason TEXT] [--note TEXT] [--json]
   sommelier task import-board FILE [--dry-run] [--json]
@@ -201,6 +205,8 @@ pub async fn run(args: &[String]) -> Result<ExitCode, String> {
         "add" => cmd_add(rest).await,
         "list" => cmd_list(rest).await,
         "show" => cmd_show(rest).await,
+        "edit" => cmd_edit(rest).await,
+        "brief" => cmd_brief(rest).await,
         "cancel" => cmd_cancel(rest).await,
         "requeue" => cmd_requeue(rest).await,
         "land" => cmd_land(rest).await,
@@ -492,6 +498,179 @@ async fn cmd_show(raw: &[String]) -> Result<ExitCode, String> {
             Ok(exit::code(exit::REFUSED))
         }
     }
+}
+
+fn refused(json_out: bool, e: &str) -> ExitCode {
+    if json_out {
+        outln!(
+            "{}",
+            json!({ "ok": false, "code": exit::REFUSED, "reason": e })
+        );
+    } else {
+        errln!("refused: {e}");
+    }
+    exit::code(exit::REFUSED)
+}
+
+async fn cmd_edit(raw: &[String]) -> Result<ExitCode, String> {
+    let usage = |e: &str| {
+        errln!("sommelier: {e}\n{USAGE}");
+        Ok(exit::code(exit::WRONG_USAGE))
+    };
+    // The flag and the body field it sets.
+    const TEXT: [(&str, &str); 6] = [
+        ("title", "title"),
+        ("kind", "kind"),
+        ("scope", "scope"),
+        ("done-when", "done_when"),
+        ("priority", "priority"),
+        ("feature", "feature"),
+    ];
+    let mut flags: Vec<&str> = TEXT.iter().map(|(flag, _)| *flag).collect();
+    flags.extend(["after", "brief", "url", "token", "token-file"]);
+    let a = match ParsedArgs::parse(raw, &flags, &["no-deps", "json"]) {
+        Ok(a) => a,
+        Err(e) => return usage(&e),
+    };
+    let [id] = a.pos.as_slice() else {
+        return usage("task edit takes one ID");
+    };
+    let mut payload = serde_json::Map::new();
+    for (flag, field) in TEXT {
+        if let Some(v) = a.get(flag) {
+            if v.trim().is_empty() {
+                return usage(&format!("--{flag} needs a value"));
+            }
+            payload.insert(field.into(), json!(v));
+        }
+    }
+    let after = a.all("after");
+    if a.flag("no-deps") && !after.is_empty() {
+        return usage("--after and --no-deps do not go together");
+    }
+    if a.flag("no-deps") || !after.is_empty() {
+        payload.insert("deps".into(), json!(after));
+    }
+    let brief_path = a.get("brief");
+    if payload.is_empty() && brief_path.is_none() {
+        return usage("nothing to edit, give at least one field");
+    }
+    payload.insert("id".into(), json!(id));
+    let json_out = a.flag("json");
+    let opts = client_opts(&a)?;
+
+    let mut brief_sha = String::new();
+    // What to put back under the task id when the hub refuses the edit after the upload.
+    let mut old_brief = None;
+    if let Some(path) = brief_path {
+        let bytes = fs::read(path).map_err(|e| format!("cannot read brief {path}: {e}"))?;
+        // Look first: an upload replaces the brief stored under the id.
+        let shown = match call_op(&opts, "task.show", json!({ "id": id })).await {
+            Ok(r) => r,
+            Err(e) => return Ok(refused(json_out, &e)),
+        };
+        let state = shown["task"]["state"].as_str().unwrap_or("");
+        if matches!(state, "closed" | "cancelled") {
+            let e = format!("task `{id}` is {state}, it cannot be edited");
+            return Ok(refused(json_out, &e));
+        }
+        if let Some(sha) = shown["task"]["brief_sha256"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            old_brief = brief::get_task_brief_http(&opts, id, sha).await.ok();
+        }
+        brief_sha = match brief::put_brief_http(&opts, id, &bytes, None).await {
+            Ok(r) => r.sha256,
+            Err(e) => return Ok(refused(json_out, &e)),
+        };
+        payload.insert("brief_sha256".into(), json!(brief_sha));
+    }
+
+    let reply = match call_op(&opts, "task.edit", Value::Object(payload)).await {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(old) = old_brief {
+                let _ = brief::put_brief_http(&opts, id, old.as_bytes(), None).await;
+            }
+            return Ok(refused(json_out, &e));
+        }
+    };
+    let unchanged = reply["unchanged"].as_bool() == Some(true);
+    if json_out {
+        outln!(
+            "{}",
+            json!({
+                "ok": true,
+                "code": exit::OK,
+                "unchanged": unchanged,
+                "task": reply["task"],
+                "notes": reply["notes"],
+                "msg_id": reply["msg_id"],
+            })
+        );
+    } else if unchanged {
+        outln!("nothing to change");
+    } else {
+        if brief_sha.is_empty() {
+            outln!("ok task {id} edited");
+        } else {
+            outln!(
+                "ok task {id} edited (brief sha256 {})",
+                &brief_sha[..12.min(brief_sha.len())]
+            );
+        }
+        outln!("{}", order_line(&reply["task"]));
+        for note in reply["notes"].as_array().into_iter().flatten() {
+            if let Some(n) = note.as_str() {
+                outln!("note: {n}");
+            }
+        }
+    }
+    Ok(exit::code(exit::OK))
+}
+
+async fn cmd_brief(raw: &[String]) -> Result<ExitCode, String> {
+    let usage = "sommelier: usage: sommelier task brief ID [--out FILE]";
+    let a = match ParsedArgs::parse(raw, &["out", "url", "token", "token-file"], &[]) {
+        Ok(a) => a,
+        Err(e) => {
+            errln!("sommelier: {e}");
+            return Ok(exit::code(exit::WRONG_USAGE));
+        }
+    };
+    let [id] = a.pos.as_slice() else {
+        errln!("{usage}");
+        return Ok(exit::code(exit::WRONG_USAGE));
+    };
+    let opts = client_opts(&a)?;
+    let shown = match call_op(&opts, "task.show", json!({ "id": id })).await {
+        Ok(r) => r,
+        Err(e) => return Ok(refused(false, &e)),
+    };
+    let sha = shown["task"]["brief_sha256"].as_str().unwrap_or("");
+    if sha.is_empty() {
+        return Ok(refused(false, &format!("task `{id}` has no brief")));
+    }
+    let text = match brief::get_task_brief_http(&opts, id, sha).await {
+        Ok(t) => t,
+        Err(e) if e.contains("HTTP 404") => {
+            let e = format!(
+                "the hub has no brief for task `{id}` (sha256 {sha}), an orchestrator can upload it with `sommelier task edit {id} --brief FILE`"
+            );
+            return Ok(refused(false, &e));
+        }
+        Err(e) => return Ok(refused(false, &e)),
+    };
+    match a.get("out") {
+        Some(path) => {
+            fs::write(path, text).map_err(|e| format!("cannot write {path}: {e}"))?;
+            outln!("ok brief of {id} written to {path}");
+        }
+        None => std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes())
+            .map_err(|e| format!("cannot print the brief: {e}"))?,
+    }
+    Ok(exit::code(exit::OK))
 }
 
 async fn cmd_cancel(raw: &[String]) -> Result<ExitCode, String> {

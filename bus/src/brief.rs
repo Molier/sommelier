@@ -256,6 +256,22 @@ pub async fn get_brief_http(
     Ok((text, actual))
 }
 
+/// The brief of a task, checked against the checksum on its card. A key member may read only by the
+/// id of an order it holds, so the id comes first; another task's upload can not stand in, the
+/// checksum is checked either way.
+pub async fn get_task_brief_http(
+    opts: &crate::client::Opts,
+    task_id: &str,
+    sha256: &str,
+) -> Result<String, String> {
+    if let Ok((text, _)) = get_brief_http(opts, task_id, Some(sha256)).await {
+        return Ok(text);
+    }
+    get_brief_http(opts, sha256, Some(sha256))
+        .await
+        .map(|(text, _)| text)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

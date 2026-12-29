@@ -688,3 +688,285 @@ async fn tail_does_not_pass_invisible_direction_marks_of_a_message() {
         "{out:?}"
     );
 }
+
+/// A hub with a member (`alice`, the token of the bus) and an orchestrator.
+async fn start_board(tag: &str) -> (Bus, String) {
+    let bus = start(tag).await;
+    let path = bus.dir.join("tokens.json");
+    let mut t = TokenFile::load(&path).unwrap();
+    let orch = t.add("orch", Role::Orchestrator).unwrap();
+    // The hub rereads the file when its time stamp or size changes.
+    t.save(&path).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    (bus, orch)
+}
+
+/// Runs the binary with `token` and returns the exit code, stdout and stderr.
+async fn cli(bus: &Bus, token: &str, args: &[&str]) -> (i32, String, String) {
+    let mut child = sommelier(bus, args)
+        .env("SOMMELIER_TOKEN", token)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{args:?} hangs");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+async fn add_task(bus: &Bus, orch: &str, id: &str, brief: &str) {
+    let file = bus.dir.join(format!("{id}-in.md"));
+    std::fs::write(&file, brief).unwrap();
+    let file = file.to_str().unwrap();
+    let (code, _, err) = cli(
+        bus,
+        orch,
+        &[
+            "task",
+            "add",
+            "--id",
+            id,
+            "--kind",
+            "fix",
+            "--title",
+            "Old title",
+            "--scope",
+            &format!("src/{id}"),
+            "--done-when",
+            "tests pass",
+            "--brief",
+            file,
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+}
+
+async fn shown(bus: &Bus, id: &str) -> serde_json::Value {
+    let (code, out, err) = cli(bus, &bus.token, &["task", "show", id, "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+async fn task_updates(bus: &Bus) -> Vec<String> {
+    let (code, out, err) = cli(bus, &bus.token, &["log", "--last", "100"]).await;
+    assert_eq!(code, 0, "{err}");
+    out.lines()
+        .filter(|l| l.contains("TASK_UPDATE"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn task_edit_changes_the_order_and_not_where_it_is() {
+    let (bus, orch) = start_board("task-edit").await;
+    add_task(&bus, &orch, "t1", "first brief\n").await;
+    add_task(&bus, &orch, "t2", "other\n").await;
+
+    let (code, _, err) = cli(&bus, &orch, &["task", "edit", "t1"]).await;
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = cli(&bus, &bus.token, &["task", "edit", "t1", "--title", "x"]).await;
+    assert_eq!(code, 3, "{err}");
+    let (code, _, err) = cli(&bus, &orch, &["task", "edit", "no-such", "--title", "x"]).await;
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("not found"), "{err}");
+
+    let before = task_updates(&bus).await.len();
+    let (code, out, err) = cli(
+        &bus,
+        &orch,
+        &[
+            "task",
+            "edit",
+            "t1",
+            "--title",
+            "Old title",
+            "--priority",
+            "normal",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "nothing to change");
+    assert_eq!(task_updates(&bus).await.len(), before);
+
+    // Somebody holds it: allowed, with a note that names them.
+    let out_path = bus.dir.join("work/brief.md");
+    let out_arg = out_path.to_str().unwrap();
+    let (code, _, err) = cli(&bus, &bus.token, &["work", "t1", "--brief-out", out_arg]).await;
+    assert_eq!(code, 0, "{err}");
+    let held = shown(&bus, "t1").await;
+
+    let new_brief = bus.dir.join("new.md");
+    std::fs::write(&new_brief, "second brief\n").unwrap();
+    let (code, out, err) = cli(
+        &bus,
+        &orch,
+        &[
+            "task",
+            "edit",
+            "t1",
+            "--title",
+            "New title",
+            "--kind",
+            "review",
+            "--scope",
+            "docs/a.md",
+            "--done-when",
+            "read",
+            "--priority",
+            "high",
+            "--after",
+            "t2",
+            "--brief",
+            new_brief.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("note: alice holds this task"), "{out}");
+    let now = shown(&bus, "t1").await;
+    for (field, want) in [
+        ("title", "New title"),
+        ("kind", "review"),
+        ("scope", "docs/a.md"),
+        ("done_when", "read"),
+        ("priority", "high"),
+    ] {
+        assert_eq!(now["task"][field], want, "{field}");
+    }
+    assert_eq!(now["task"]["deps"], serde_json::json!(["t2"]));
+    for field in ["state", "attempt", "branch"] {
+        assert_eq!(now["task"][field], held["task"][field], "{field}");
+    }
+    assert_eq!(now["lease"], held["lease"]);
+    let last = task_updates(&bus).await.pop().unwrap();
+    assert!(last.contains("\"reason\":\"edited\""), "{last}");
+    let (code, out, err) = cli(&bus, &bus.token, &["task", "brief", "t1"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "second brief\n");
+
+    let (code, _, err) = cli(&bus, &orch, &["task", "edit", "t1", "--no-deps"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        shown(&bus, "t1").await["task"]["deps"],
+        serde_json::json!([])
+    );
+
+    let (code, _, err) = cli(&bus, &orch, &["task", "cancel", "t2"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = cli(&bus, &orch, &["task", "edit", "t2", "--title", "x"]).await;
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("cancelled"), "{err}");
+    // A refused edit leaves the brief as it was.
+    let (code, _, _) = cli(
+        &bus,
+        &orch,
+        &["task", "edit", "t2", "--brief", new_brief.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 3);
+    let (code, out, err) = cli(&bus, &bus.token, &["task", "brief", "t2"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "other\n");
+}
+
+#[tokio::test]
+async fn task_brief_and_unknown_checksums() {
+    let (bus, orch) = start_board("task-brief").await;
+    add_task(&bus, &orch, "t1", "the brief\n").await;
+
+    let file = bus.dir.join("got.md");
+    let file_arg = file.to_str().unwrap();
+    let (code, out, err) = cli(
+        &bus,
+        &bus.token,
+        &["task", "brief", "t1", "--out", file_arg],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("written to"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the brief\n");
+
+    // A client can not name a brief the hub does not have.
+    let opts = sommelier::client::Opts {
+        url: bus.url.clone(),
+        token: orch.clone(),
+    };
+    let gone = "0".repeat(64);
+    for body in [
+        serde_json::json!({"op": "task.add", "id": "t2", "title": "t", "kind": "fix",
+            "scope": "src/b", "done_when": "ok", "brief_sha256": gone}),
+        serde_json::json!({"op": "task.edit", "id": "t1", "brief_sha256": gone}),
+    ] {
+        let err = sommelier::client::request_ok(&opts, body)
+            .await
+            .unwrap_err();
+        assert!(err.contains("has no brief with sha256"), "{err}");
+    }
+
+    std::fs::remove_dir_all(bus.dir.join("briefs")).unwrap();
+    let (code, _, err) = cli(&bus, &bus.token, &["task", "brief", "t1"]).await;
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("the hub has no brief for task `t1`"), "{err}");
+}
+
+#[tokio::test]
+async fn work_does_not_keep_a_lease_it_cannot_start() {
+    let (bus, orch) = start_board("work-brief").await;
+    add_task(&bus, &orch, "t1", "the brief\n").await;
+
+    // A file where the folder should be: nothing can be written there, not even by root.
+    let blocked = bus.dir.join("t1-in.md/brief.md");
+    let (code, _, err) = cli(
+        &bus,
+        &bus.token,
+        &["work", "t1", "--brief-out", blocked.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("cannot write"), "{err}");
+    let t = shown(&bus, "t1").await;
+    assert_eq!(
+        (t["task"]["state"].as_str(), &t["task"]["attempt"]),
+        (Some("ready"), &1.into())
+    );
+
+    // The write itself fails after the lease: it is given back.
+    #[cfg(target_os = "linux")]
+    {
+        let (code, _, err) = cli(
+            &bus,
+            &bus.token,
+            &["work", "t1", "--brief-out", "/dev/full"],
+        )
+        .await;
+        assert_eq!(code, 3, "{err}");
+        assert!(err.contains("cannot write /dev/full"), "{err}");
+        assert!(err.contains("the lease was given back"), "{err}");
+        let t = shown(&bus, "t1").await;
+        assert_eq!(t["task"]["state"], "ready");
+        assert_ne!(t["lease"]["state"], "active");
+    }
+
+    let attempt = shown(&bus, "t1").await["task"]["attempt"].clone();
+    std::fs::remove_dir_all(bus.dir.join("briefs")).unwrap();
+    let out_path = bus.dir.join("work/brief.md");
+    let (code, _, err) = cli(
+        &bus,
+        &bus.token,
+        &["work", "t1", "--brief-out", out_path.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("404"), "{err}");
+    let t = shown(&bus, "t1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(t["task"]["attempt"], attempt);
+}

@@ -579,6 +579,14 @@ The requests and the tick read the bundles and diffs from the store of the intak
 tier 0 member can read the order it holds. A key member reads a brief only by the id of an order on which it holds
 the active lease, never by hash, and only while it has a tier (`403` otherwise). `PUT` stays with the orchestrator.
 
+**`task.edit`** `{"id", ...}` (orchestrator) changes an order that is not `closed` or `cancelled`. It takes `title`,
+`kind`, `scope`, `done_when`, `priority`, `deps`, `feature` and `brief_sha256`, at least one of them, and ignores
+every other field: state, attempt, lease and branch do not change. It writes a `TASK_UPDATE` with `reason`
+`edited` and the new `task_row`, and `notes` in the reply name the holder of a held order. When nothing differs it
+answers `"unchanged": true` and writes nothing. A `brief_sha256` in `task.add` or `task.edit` must be a brief the
+hub has, so upload it with `PUT /api/brief/<id>` first. The same holds when `task.add` sets an order `ready` by
+`state`.
+
 **`review.resolve`** `{"task","n","decision","reason"}` (a maintainer: an orchestrator, a member that the hub config lists, or
 a key member at tier 3). It settles a review that waits for ever, an escalated review or an audit that disagrees.
 `decision` is `pass` or `fail`. The hub writes a FACT `review/<task>/<n>` that changes the verdict of the answered
